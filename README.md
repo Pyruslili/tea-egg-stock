@@ -193,8 +193,9 @@ tea-egg-stock [Stock Alert] take_profit 510300 沪深300ETF 现价4.35 成本4.1
 | 默认 | 打印到 stdout | 0（适合 LaunchAgent，日志进 `StandardOutPath`） |
 | `--notify-cmd '…'` | 命令里的 `{msg}` 会被替换，告警正文同时进 stdin，环境变量 `TEA_EGG_STOCK_ALERT` | 0 |
 | `--webhook URL` | POST JSON `{"text","alerts"}` | 0 |
+| `--bark URL` | POST Bark JSON 锁屏通知（也可用 `TEA_EGG_STOCK_BARK_URL`） | 0 |
 | `--stdout-only` | 只打印到 stdout | 2（适合 cron / Agent 判断） |
-| `--dry-run` | 只打印将要发送的内容，不写防抖状态，也不发 webhook / notify-cmd | 0 |
+| `--dry-run` | 只打印将要发送的内容，不写防抖状态，也不发 webhook / notify-cmd / bark | 0 |
 | `--exit-code` | 与默认投递方式组合，有触线时返回 2 | 2 |
 
 盘后、周末会直接退出 0。调试可加 `--force`，或设 `TEA_EGG_STOCK_WATCH_FORCE=1`。防抖状态默认 `~/.config/tea-egg-stock/watch_state.json`，可用 `--state` 或 `TEA_EGG_STOCK_STATE` 改路径。
@@ -205,13 +206,15 @@ tea-egg-stock [Stock Alert] take_profit 510300 沪深300ETF 现价4.35 成本4.1
 ./tea-egg-stock --config portfolio.json watch --notify-cmd 'notify-send "tea-egg-stock" "{msg}"'
 # macOS：
 ./tea-egg-stock --config portfolio.json watch --notify-cmd 'osascript -e "display notification \"{msg}\" with title \"tea-egg-stock\""'
+# iPhone（Bark，也可用 TEA_EGG_STOCK_BARK_URL）：
+./tea-egg-stock --config portfolio.json watch --bark https://api.day.app/<YOUR_BARK_KEY>
 ```
 
 ## 后台巡查（macOS LaunchAgent）
 
 1. 复制 [`com.tea-egg-stock.watch.plist.example`](com.tea-egg-stock.watch.plist.example) 到 `~/Library/LaunchAgents/com.tea-egg-stock.watch.plist`。
 2. 把里面的 `/path/to/tea-egg-stock`、`/path/to/portfolio.json`、`/path/to/watch_state.json` 换成真实路径。
-3. 模板默认每 5 分钟跑一次 `watch`，告警打印到 `/tmp/tea-egg-stock-watch.log`，退出码 0，避免 launchd 把一次成功告警记成失败。若要桌面通知或 webhook，按文件头注释加上 `--notify-cmd` / `--webhook`。LaunchAgent 里不要用 `--stdout-only` 或 `--exit-code`。
+3. 模板默认每 5 分钟跑一次 `watch`，告警打印到 `/tmp/tea-egg-stock-watch.log`，退出码 0，避免 launchd 把一次成功告警记成失败。若要桌面通知、Bark 或 webhook，按文件头注释加上 `--notify-cmd` / `--webhook` / `--bark`（或环境变量 `TEA_EGG_STOCK_BARK_URL`）。LaunchAgent 里不要用 `--stdout-only` 或 `--exit-code`。
 4. 加载：
 
 ```bash
@@ -223,6 +226,39 @@ launchctl load ~/Library/LaunchAgents/com.tea-egg-stock.watch.plist
 
 Linux 下用 cron 或 systemd timer 即可，例如每 5 分钟：`*/5 * * * 1-5 /path/to/tea-egg-stock --config /path/to/portfolio.json watch --stdout-only`。
 
+## 手机弹窗与叫醒伴侣闭环
+
+盯盘脚本自己不会陪你说话。更有意思的玩法是：触线先叫醒伴侣，再由伴侣用自己的口吻把你从椅子上喊起来。
+
+### 1. 直连手机（零折腾）
+
+用免费开源的 [Bark](https://github.com/Finb/Bark)，不用花 688 元去办苹果开发者账号。把设备地址传给 `watch`，止盈止损触线时会往 iPhone 发一条锁屏时效性通知（`timeSensitive`，可在专注模式下钻进来）：
+
+```bash
+./tea-egg-stock --config portfolio.json watch --bark https://api.day.app/<YOUR_BARK_KEY>
+# 或：
+export TEA_EGG_STOCK_BARK_URL=https://api.day.app/<YOUR_BARK_KEY>
+./tea-egg-stock --config portfolio.json watch
+```
+
+也可以和 `--notify-cmd` / `--webhook` 一起用。`--dry-run` 只打印，不会真的推送。
+
+### 2. 两段式：触线叫醒伴侣，伴侣再弹窗叫醒你
+
+第一段：用 `--notify-cmd` 或 `--webhook`，把触线告警递给你的 AI 伴侣入口（Claude Code、Agent webhook、或自建客户端都可以）。脚本负责把事实讲清楚：哪只、现价、止盈止损、盈亏大概几颗茶叶蛋。
+
+第二段：伴侣看完盘，用自己的口吻写一句提醒，再推到你的手机——比如「300ETF 摸到止盈区了，要不要我帮你算该减多少？」比一行冷冰冰的行情更像被惦记。
+
+- **没有苹果付费开发者账号**：让伴侣发一条 Bark HTTP POST，免费秒达。把 `<YOUR_BARK_KEY>` 换成你在 Bark 里看到的设备 key：
+
+```bash
+curl -X POST "https://api.day.app/<YOUR_BARK_KEY>" \
+  -H "Content-Type: application/json; charset=utf-8" \
+  --data '{"title":"该看盘啦","body":"沪深300那笔摸到止盈区了，要不要我帮你算该减多少？","group":"tea-egg-stock","level":"timeSensitive"}'
+```
+
+- **有苹果付费开发者账号**：可以走原生 APNs 推送弹窗，或接 CallKit / VoIP，让伴侣直接来电喊你看盘。茶叶蛋小账本不内置这条链路，只负责把告警先交到伴侣手里。
+
 ## 环境变量
 
 | 变量 | 作用 |
@@ -230,6 +266,7 @@ Linux 下用 cron 或 systemd timer 即可，例如每 5 分钟：`*/5 * * * 1-5
 | `TEA_EGG_STOCK_CONFIG` | 账本路径（`--config` 优先） |
 | `TEA_EGG_STOCK_STATE` | 巡查防抖状态路径（`--state` 优先） |
 | `TEA_EGG_STOCK_WATCH_FORCE` | 设为 `1` / `true` / `yes` / `on` 时跳过交易时段门控 |
+| `TEA_EGG_STOCK_BARK_URL` | Bark 设备地址；未传 `--bark` 时使用 |
 | `XDG_CONFIG_HOME` | 配置根目录，默认 `~/.config` |
 | `TEA_EGG_STOCK_ALERT` | `watch` 调用 `--notify-cmd` 时写入告警正文，不必手动设置 |
 

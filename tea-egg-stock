@@ -22,6 +22,7 @@ EGG = 2.5
 WATER = 0.1
 UA = "Mozilla/5.0 (tea-egg-stock)"
 TIMEOUT = 4
+BARK_TIMEOUT = 10
 
 INDEXES = [
     ("sh000001", "沪"),
@@ -1037,6 +1038,40 @@ def deliver_webhook(url: str, text: str, alerts: list[dict]) -> bool:
         return False
 
 
+def bark_url_of(args: argparse.Namespace) -> str:
+    raw = getattr(args, "bark", None) or os.environ.get("TEA_EGG_STOCK_BARK_URL") or ""
+    return raw.strip()
+
+
+def deliver_bark(url: str, text: str, alerts: list[dict]) -> bool:
+    del alerts  # 签名与 webhook 对齐，Bark 正文只用 text
+    target = url.strip().rstrip("/")
+    body = json.dumps(
+        {
+            "title": "tea-egg-stock 触线提醒",
+            "body": text,
+            "group": "tea-egg-stock",
+            "level": "timeSensitive",
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        target,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": UA},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=BARK_TIMEOUT) as resp:
+            if 200 <= getattr(resp, "status", 200) < 300:
+                return True
+            print(f"stock-watch: bark HTTP {resp.status}", file=sys.stderr)
+            return False
+    except urllib.error.URLError as exc:
+        print(f"stock-watch: bark 失败：{exc}", file=sys.stderr)
+        return False
+
+
 def deliver_alert(args: argparse.Namespace, text: str, alerts: list[dict]) -> bool:
     if args.dry_run:
         print(f"dry-run: {text}")
@@ -1044,12 +1079,15 @@ def deliver_alert(args: argparse.Namespace, text: str, alerts: list[dict]) -> bo
     if args.stdout_only:
         print(text)
         return True
-    custom = bool(args.notify_cmd or args.webhook)
+    bark = bark_url_of(args)
+    custom = bool(args.notify_cmd or args.webhook or bark)
     ok = True
     if args.notify_cmd:
         ok = deliver_notify_cmd(args.notify_cmd, text) and ok
     if args.webhook:
         ok = deliver_webhook(args.webhook, text, alerts) and ok
+    if bark:
+        ok = deliver_bark(bark, text, alerts) and ok
     if custom:
         return ok
     print(text)
@@ -1589,20 +1627,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="盘中触线巡查（给 LaunchAgent / cron 调）。自选增删请用 trade watch",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "退出码：无触线，或默认 / --notify-cmd / --webhook 投递成功为 0；运行出错为 1。\n"
+            "退出码：无触线，或默认 / --notify-cmd / --webhook / --bark 投递成功为 0；运行出错为 1。\n"
             "只有显式 --stdout-only 或 --exit-code 时，有触线才返回 2（避免 LaunchAgent 把告警记成失败）。\n"
-            "投递：默认打印到 stdout。也可用 --notify-cmd / --webhook；--stdout-only 只打印。"
+            "投递：默认打印到 stdout。也可用 --notify-cmd / --webhook / --bark（或 TEA_EGG_STOCK_BARK_URL）；"
+            "--stdout-only 只打印。--dry-run 不会发送。"
         ),
     )
     wcmd.add_argument("--force", action="store_true", help="跳过交易时段门控（也可用 TEA_EGG_STOCK_WATCH_FORCE=1）")
     wcmd.add_argument("--now", help="假定当前时间（Asia/Shanghai），如 2026-12-03 10:00")
     wcmd.add_argument("--state", help="防抖状态文件（默认 ~/.config/tea-egg-stock/watch_state.json）")
     wcmd.add_argument("--price", action="append", default=[], metavar="代码=价", help="模拟现价，不拉行情")
-    wcmd.add_argument("--dry-run", action="store_true", help="只打印将投递的内容，不发 webhook / notify-cmd")
+    wcmd.add_argument("--dry-run", action="store_true", help="只打印将投递的内容，不发 webhook / notify-cmd / bark")
     wcmd.add_argument("--stdout-only", action="store_true", help="只打印告警到 stdout，有触线时退出码 2")
     wcmd.add_argument("--exit-code", action="store_true", help="有触线时返回 2（LaunchAgent 默认不要加）")
     wcmd.add_argument("--notify-cmd", help="自定义通知命令，可用 {msg}，告警正文也会进 stdin")
     wcmd.add_argument("--webhook", help="POST JSON {text, alerts} 到该 URL")
+    wcmd.add_argument(
+        "--bark",
+        metavar="URL",
+        help="POST Bark JSON 到该设备地址（也可用环境变量 TEA_EGG_STOCK_BARK_URL）",
+    )
     return p
 
 

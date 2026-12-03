@@ -5,10 +5,11 @@
   后，把 /path/to/tea-egg-stock、/path/to/portfolio.json、/path/to/watch_state.json
   换成你的真实路径，再 launchctl load。
 
-  告警投递（写在 ProgramArguments 里，三选一或组合）：
+  告警投递（写在 ProgramArguments 里，可组合）：
     不额外加标志     默认把告警打印到 StandardOutPath，退出码 0（适合 LaunchAgent）
     --notify-cmd …   自定义命令，{msg} 会被替换，正文也会进 stdin
     --webhook URL    POST JSON {"text","alerts"}
+    --bark URL       POST Bark 锁屏通知（也可用环境变量 TEA_EGG_STOCK_BARK_URL）
     --stdout-only    只打印到 stdout，有触线时退出码 2（适合 cron；LaunchAgent 慎用）
 -->
 <plist version="1.0">

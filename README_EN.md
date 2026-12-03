@@ -12,7 +12,7 @@ The [Chinese README](README.md) is the canonical manual, including live sample o
 - Local JSON book for cash, positions, watchlist, and funds.
 - `trade` updates the book in one shot; `watch` can be cron'd for take-profit / stop-loss alerts with once-per-session debounce.
 - Config via `--config` / `TEA_EGG_STOCK_CONFIG` (default `~/.config/tea-egg-stock/portfolio.json`).
-- Alert delivery via stdout, `--notify-cmd`, or `--webhook`.
+- Alert delivery via stdout, `--notify-cmd`, `--webhook`, or `--bark` / `TEA_EGG_STOCK_BARK_URL`.
 
 ## Quick start
 
@@ -48,10 +48,19 @@ Query commands accept `--json`. `trade` writes only the local JSON file.
 - default: print to stdout, exit 0 (LaunchAgent-friendly)
 - `--notify-cmd`: substitute `{msg}`, also send the text on stdin and in `TEA_EGG_STOCK_ALERT`
 - `--webhook`: POST `{"text","alerts"}`
+- `--bark URL` or `TEA_EGG_STOCK_BARK_URL`: POST a Bark iOS lock-screen push (`timeSensitive`); exit 0 on success, LaunchAgent-friendly. `--dry-run` never sends.
 - `--stdout-only`: print to stdout, exit 2 on an alert (handy for cron)
-- `--dry-run`: print what would be sent; do not write debounce state
+- `--dry-run`: print what would be sent; do not write debounce state or contact Bark / webhook / notify-cmd
 
 Debounce state lives at `~/.config/tea-egg-stock/watch_state.json`, or `--state` / `TEA_EGG_STOCK_STATE`. A LaunchAgent template is in `com.tea-egg-stock.watch.plist.example`.
+
+For phone alerts, the simplest path is the free, open-source [Bark](https://github.com/Finb/Bark) app — no paid Apple Developer Program needed. You can also do a two-stage wake: `--notify-cmd` or `--webhook` delivers the alert to your AI companion first, then the companion rewrites it in its own voice and pushes it to your phone (again via Bark, or, if you have a paid Apple developer account, via native APNs or CallKit / VoIP so the companion can literally call you). A Bark example:
+
+```bash
+curl -X POST "https://api.day.app/<YOUR_BARK_KEY>" \
+  -H "Content-Type: application/json; charset=utf-8" \
+  --data '{"title":"Time to look at the book","body":"CSI 300 hit the take-profit zone. Want me to size a trim?","group":"tea-egg-stock","level":"timeSensitive"}'
+```
 
 ## Disclaimer
 
