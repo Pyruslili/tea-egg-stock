@@ -1,0 +1,19 @@
+# Real holdings — never commit these
+portfolio.json
+*.local.json
+watch_state.json
+stock_alert_state.json
+stock_portfolio.json
+state/
+
+# Runtime / editor debris
+*.log
+*.tmp
+*.lock
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*

@@ -1,0 +1,1676 @@
+#!/usr/bin/env python3
+"""茶叶蛋盯盘小账本：查岗 / 隔夜 / 临查 / 场外基金 / 板块 / 改账 / 盘中触线巡查。零登录，无重依赖。"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+SH = ZoneInfo("Asia/Shanghai")
+EGG = 2.5
+WATER = 0.1
+UA = "Mozilla/5.0 (tea-egg-stock)"
+TIMEOUT = 4
+
+INDEXES = [
+    ("sh000001", "沪"),
+    ("sh000688", "科创"),
+    ("sz399006", "创业"),
+]
+
+# 隔夜：纳指 / 费城半 / 英伟达 / 金龙 / 离岸人民币
+OVERNIGHT_EM = [
+    ("100.NDX", "纳指", "IXIC"),
+    ("251.SOX", "费城半", "SOX"),
+    ("105.NVDA", "英伟达", "NVDA"),
+    ("251.HXC", "金龙HXC", "HXC"),
+    ("133.USDCNH", "离岸人民币", "USDCNH"),
+]
+KWEB_FALLBACK = ("105.KWEB", "中概KWEB", "KWEB")
+
+
+# --config / --state 解析后写入这里，供 book_path / alert_state_path 使用。
+_ACTIVE_BOOK: Path | None = None
+_ACTIVE_STATE: Path | None = None
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(xdg) if xdg else Path.home() / ".config"
+    return root / "tea-egg-stock"
+
+
+def default_book_path() -> Path:
+    return Path(
+        os.environ.get("TEA_EGG_STOCK_CONFIG")
+        or (config_dir() / "portfolio.json")
+    )
+
+
+def default_state_path() -> Path:
+    return Path(
+        os.environ.get("TEA_EGG_STOCK_STATE")
+        or (config_dir() / "watch_state.json")
+    )
+
+
+def apply_path_args(args: argparse.Namespace) -> None:
+    global _ACTIVE_BOOK, _ACTIVE_STATE
+    cfg = getattr(args, "config", None)
+    if cfg:
+        _ACTIVE_BOOK = Path(cfg)
+    st = getattr(args, "state", None)
+    if st:
+        _ACTIVE_STATE = Path(st)
+
+
+def fail(msg: str, code: int = 1) -> int:
+    print(msg, file=sys.stderr)
+    return code
+
+
+def fmt_px(x: float) -> str:
+    ax = abs(x)
+    if ax >= 10:
+        return f"{x:.2f}"
+    if ax >= 2:
+        return f"{x:.4f}".rstrip("0").rstrip(".")
+    return f"{x:.3f}"
+
+
+def fmt_pct(x: float) -> str:
+    return f"{x:+.2f}%"
+
+
+def fmt_amt(yuan: float) -> str:
+    ax = abs(yuan)
+    if ax >= 1e8:
+        v = yuan / 1e8
+        return f"{v:.1f}亿".replace(".0亿", "亿")
+    if ax >= 1e4:
+        v = yuan / 1e4
+        return f"{v:.0f}万" if ax >= 1e6 else f"{v:.1f}万".replace(".0万", "万")
+    return f"{yuan:.0f}元" if ax >= 1 else f"{yuan:.2f}元"
+
+
+def fmt_money(x: float) -> str:
+    return f"{x:+.2f}" if x != 0 else "0.00"
+
+
+def fun_units(pnl: float) -> str:
+    if pnl >= 0:
+        n = pnl / EGG
+        if n < 1:
+            return "不足1颗茶叶蛋" if pnl > 0 else "0颗茶叶蛋"
+        return f"{n:.0f}颗茶叶蛋" if n >= 10 else f"{n:.1f}颗茶叶蛋".replace(".0颗", "颗")
+    n = abs(pnl) / WATER
+    if n < 1:
+        return "不足1瓶矿泉水"
+    return f"{n:.0f}瓶矿泉水" if n >= 10 else f"{n:.1f}瓶矿泉水".replace(".0瓶", "瓶")
+
+
+def pocket_line(amount: float) -> str:
+    return f"落袋 {fmt_money(amount)} ≈{fun_units(amount)}"
+
+
+def emit_out(args: argparse.Namespace, lines: list[str], payload, *, cap: int = 25) -> int:
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        return 0
+    print("\n".join(lines[:cap]) if lines else "无结果")
+    return 0
+
+
+def http_get(url: str, encoding: str = "utf-8") -> str:
+
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        return resp.read().decode(encoding, errors="replace")
+
+
+def is_a_code(code: str) -> bool:
+    return bool(re.fullmatch(r"\d{6}", code))
+
+
+def tencent_symbol(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        raise ValueError("空代码")
+    low = s.lower()
+    up = s.upper()
+    if low.startswith(("sh", "sz")) and re.fullmatch(r"(sh|sz)\d{6}", low):
+        return low
+    if low.startswith("hk"):
+        digits = re.sub(r"\D", "", low)
+        return "hk" + digits.zfill(5)
+    if low.startswith("us"):
+        return "us" + re.sub(r"[^A-Za-z0-9]", "", s[2:]).upper()
+    if low.startswith("fx_"):
+        return low
+    if up.endswith(".HK"):
+        return "hk" + re.sub(r"\D", "", up[:-3]).zfill(5)
+    if re.fullmatch(r"\d{6}", s):
+        return ("sh" if s[0] in "569" else "sz") + s
+    if re.fullmatch(r"\d{1,5}", s):
+        return "hk" + s.zfill(5)
+    ticker = re.sub(r"\.(US|OQ|O|N|AM|NYSE|NASDAQ)$", "", up, flags=re.I)
+    if re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", ticker):
+        return "us" + ticker.replace(".", "")
+    raise ValueError(f"无法识别代码：{raw}")
+
+
+def display_code(raw: str) -> str:
+    s = raw.strip().upper()
+    if re.fullmatch(r"\d{6}", raw.strip()):
+        return raw.strip()
+    try:
+        sym = tencent_symbol(raw)
+    except ValueError:
+        return raw.strip()
+    if sym.startswith(("sh", "sz")):
+        return sym[2:]
+    if sym.startswith("hk"):
+        return sym[2:]
+    if sym.startswith("us"):
+        return sym[2:]
+    return raw.strip()
+
+
+def parse_tencent_line(body: str) -> dict | None:
+    body = body.strip().strip('"')
+    if not body:
+        return None
+    f = body.split("~")
+    if len(f) < 35:
+        return None
+    try:
+        price = float(f[3])
+        prev = float(f[4]) if f[4] else 0.0
+        chg_pct = float(f[32]) if f[32] else (0.0 if not prev else (price / prev - 1) * 100)
+        high = float(f[33]) if f[33] else price
+        low = float(f[34]) if f[34] else price
+    except ValueError:
+        return None
+    # A股/指数 [37] 为万元；美股 [37] 多为原币成交额
+    amt = 0.0
+    if len(f) > 37 and f[37]:
+        try:
+            raw_amt = float(f[37])
+            kind = (f[0] or "").strip()
+            amt = raw_amt * 10000 if kind in {"1", "51", "3"} else raw_amt
+        except ValueError:
+            amt = 0.0
+    return {
+        "name": f[1],
+        "code": f[2],
+        "price": price,
+        "prev": prev,
+        "pct": chg_pct,
+        "high": high,
+        "low": low,
+        "amount": amt,
+    }
+
+
+def fetch_tencent(symbols: list[str]) -> dict[str, dict]:
+    if not symbols:
+        return {}
+    # 保序去重
+    seen = []
+    for s in symbols:
+        if s not in seen:
+            seen.append(s)
+    url = "https://qt.gtimg.cn/q=" + ",".join(seen)
+    text = http_get(url, encoding="gbk")
+    out: dict[str, dict] = {}
+    for chunk in text.split(";"):
+        chunk = chunk.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        key, _, rest = chunk.partition("=")
+        sym = key[2:] if key.startswith("v_") else key
+        parsed = parse_tencent_line(rest)
+        if parsed:
+            out[sym] = parsed
+    return out
+
+
+def fetch_eastmoney(secids: list[str]) -> dict[str, dict]:
+    if not secids:
+        return {}
+    url = (
+        "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&np=1"
+        "&fields=f12,f13,f14,f2,f3,f4,f15,f16,f18,f6"
+        "&secids=" + ",".join(secids)
+    )
+    data = json.loads(http_get(url, encoding="utf-8"))
+    rows = ((data.get("data") or {}).get("diff")) or []
+    out: dict[str, dict] = {}
+    for row in rows:
+        code = str(row.get("f12") or "")
+        mkt = row.get("f13")
+        sid = f"{mkt}.{code}" if mkt is not None else code
+        price = row.get("f2")
+        if price in (None, "-", ""):
+            continue
+        try:
+            price = float(price)
+            pct = float(row.get("f3") or 0)
+            prev = float(row.get("f18") or 0)
+            high = float(row.get("f15") or price)
+            low = float(row.get("f16") or price)
+            amt = float(row.get("f6") or 0)
+        except (TypeError, ValueError):
+            continue
+        out[sid] = {
+            "name": row.get("f14") or code,
+            "code": code,
+            "price": price,
+            "prev": prev,
+            "pct": pct,
+            "high": high,
+            "low": low,
+            "amount": amt,
+        }
+    return out
+
+
+def book_path() -> Path:
+    return _ACTIVE_BOOK or default_book_path()
+
+
+def load_book(path: Path | None = None) -> dict:
+    path = path or book_path()
+    if not path.is_file():
+        return {"cash": 0.0, "realized": 0.0, "positions": [], "watch": [], "funds": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"账本读失败：{path}（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"账本格式不对：{path}")
+    cash = data.get("cash", data.get("available_cash", 0) or 0)
+    try:
+        cash = float(cash)
+    except (TypeError, ValueError):
+        cash = 0.0
+    positions = data.get("positions") or data.get("holdings") or []
+    watch = data.get("watch") or data.get("watchlist") or []
+    if not isinstance(positions, list):
+        positions = []
+    if not isinstance(watch, list):
+        watch = []
+    realized = data.get("realized", data.get("realized_pnl", data.get("pocketed", 0))) or 0
+    try:
+        realized = float(realized)
+    except (TypeError, ValueError):
+        realized = 0.0
+    funds = data.get("funds") or []
+    if not isinstance(funds, list):
+        funds = []
+    return {
+        "cash": cash,
+        "realized": realized,
+        "positions": [normalize_pos(p) for p in positions if isinstance(p, dict) and p.get("code")],
+        "watch": [normalize_watch(w) for w in watch if _watch_code(w)],
+        "funds": [normalize_fund(f) for f in funds if _fund_code(f)],
+    }
+
+
+def _watch_code(w) -> str:
+    if isinstance(w, str):
+        return w.strip()
+    if isinstance(w, dict):
+        return str(w.get("code") or "").strip()
+    return ""
+
+
+def _tp_of(p: dict) -> list[float] | None:
+    raw = p.get("tp") or p.get("take_profit") or p.get("takeProfit")
+    if raw is None:
+        lo, hi = p.get("tp_low") or p.get("tpLo"), p.get("tp_high") or p.get("tpHi")
+        if lo is not None and hi is not None:
+            raw = [lo, hi]
+    if not raw:
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        try:
+            lo, hi = float(raw[0]), float(raw[1])
+            return [min(lo, hi), max(lo, hi)]
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _stop_of(p: dict) -> float | None:
+    raw = p.get("stop", p.get("hard_stop", p.get("hardStop")))
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_pos(p: dict) -> dict:
+    code = str(p.get("code") or "").strip()
+    try:
+        shares = float(p.get("shares") or p.get("qty") or 0)
+    except (TypeError, ValueError):
+        shares = 0.0
+    try:
+        cost = float(p.get("cost") or p.get("avg_cost") or p.get("cost_basis") or 0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    out = {
+        "code": code,
+        "name": str(p.get("name") or "").strip(),
+        "shares": shares,
+        "cost": cost,
+    }
+    tp = _tp_of(p)
+    if tp:
+        out["tp"] = tp
+    stop = _stop_of(p)
+    if stop is not None:
+        out["stop"] = stop
+    return out
+
+
+def normalize_watch(w) -> dict:
+    if isinstance(w, str):
+        return {"code": w.strip(), "name": ""}
+    return {"code": str(w.get("code") or "").strip(), "name": str(w.get("name") or "").strip()}
+
+
+def _fund_code(f) -> str:
+    if isinstance(f, str):
+        return f.strip()
+    if isinstance(f, dict):
+        return str(f.get("code") or "").strip()
+    return ""
+
+
+def _opt_float(raw) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val == 0:
+        return None
+    return val
+
+
+def normalize_fund(f) -> dict:
+    if isinstance(f, str):
+        return {"code": f.strip(), "name": ""}
+    out = {
+        "code": str(f.get("code") or "").strip(),
+        "name": str(f.get("name") or "").strip(),
+    }
+    amount = _opt_float(f.get("amount"))
+    shares = _opt_float(f.get("shares") or f.get("qty"))
+    cost = _opt_float(f.get("cost") or f.get("avg_cost"))
+    if amount is not None:
+        out["amount"] = amount
+    if shares is not None:
+        out["shares"] = shares
+    if cost is not None:
+        out["cost"] = cost
+    return out
+
+
+def save_book(book: dict, path: Path | None = None) -> None:
+    path = path or book_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "cash": round(float(book.get("cash") or 0), 2),
+        "realized": round(float(book.get("realized") or 0), 2),
+        "positions": book.get("positions") or [],
+        "watch": book.get("watch") or [],
+        "funds": book.get("funds") or [],
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def find_pos(book: dict, code: str) -> dict | None:
+    code = display_code(code)
+    for p in book["positions"]:
+        if display_code(p["code"]) == code or p["code"] == code:
+            return p
+    return None
+
+
+def quote_of(quotes: dict[str, dict], raw_code: str) -> dict | None:
+    try:
+        sym = tencent_symbol(raw_code)
+    except ValueError:
+        return None
+    return quotes.get(sym)
+
+
+def pos_line(pos: dict, q: dict | None) -> str:
+    code = display_code(pos["code"])
+    name = pos.get("name") or (q["name"] if q else "")
+    name = short_name(name)
+    if not q:
+        return f"{code} {name} 无行情".strip()
+    price = q["price"]
+    shares = float(pos.get("shares") or 0)
+    cost = float(pos.get("cost") or 0)
+    bits = [f"{code} {name} {fmt_px(price)} {fmt_pct(q['pct'])} 额{fmt_amt(q['amount'])}".strip()]
+    if shares and cost:
+        pnl = (price - cost) * shares
+        pnl_pct = (price / cost - 1) * 100
+        bits.append(f"盈{fmt_money(pnl)}({fmt_pct(pnl_pct)})")
+    elif shares:
+        bits.append(f"{shares:g}份")
+    alerts: list[str] = []
+    tp = pos.get("tp")
+    if tp and price > 0:
+        lo, hi = tp
+        if lo <= price <= hi:
+            bits.append("止盈区内")
+            alerts.append("ALERT")
+        elif price > hi:
+            bits.append(f"已超止盈{fmt_pct((price / hi - 1) * 100)}")
+            alerts.append("ALERT")
+        else:
+            bits.append(f"距止盈{fmt_pct((lo / price - 1) * 100)}")
+    stop = pos.get("stop")
+    if stop:
+        dist = (price / stop - 1) * 100
+        if price <= stop:
+            bits.append("跌破止损")
+            alerts.append("ALERT")
+        else:
+            bits.append(f"距止损{fmt_pct(dist)}")
+            if dist <= 1:
+                alerts.append("ALERT")
+    if shares and cost:
+        bits.append(f"≈{fun_units((price - cost) * shares)}")
+    line = " ".join(bits)
+    if alerts:
+        line = "[ALERT] " + line
+    return line
+
+
+def short_name(name: str) -> str:
+    return re.sub(r"(国联安|广发|国泰|华夏|易方达|南方|嘉实)$", "", name).strip() or name.strip()
+
+
+def watch_line(w: dict, q: dict | None) -> str:
+    code = display_code(w["code"])
+    name = w.get("name") or (q["name"] if q else "")
+    name = short_name(name)
+    if not q:
+        return f"{code} {name} 无行情".strip()
+    return f"{code} {name} {fmt_px(q['price'])} {fmt_pct(q['pct'])} 额{fmt_amt(q['amount'])}".strip()
+
+
+def _quote_payload(q: dict | None) -> dict | None:
+    if not q:
+        return None
+    return {
+        "name": q.get("name") or "",
+        "price": q["price"],
+        "pct": q["pct"],
+        "high": q.get("high"),
+        "low": q.get("low"),
+        "amount": q.get("amount") or 0,
+    }
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    path = book_path()
+    if not path.is_file():
+        return fail(f"账本不存在：{path}")
+    book = load_book(path)
+    symbols = [s for s, _ in INDEXES]
+    for p in book["positions"]:
+        try:
+            symbols.append(tencent_symbol(p["code"]))
+        except ValueError:
+            pass
+    for w in book["watch"]:
+        try:
+            symbols.append(tencent_symbol(w["code"]))
+        except ValueError:
+            pass
+    try:
+        quotes = fetch_tencent(symbols)
+    except Exception as exc:
+        return fail(f"行情拉取失败：{exc}")
+    idx_parts = []
+    idx_json = []
+    for sym, label in INDEXES:
+        q = quotes.get(sym)
+        if q:
+            idx_parts.append(f"{label}{fmt_px(q['price'])} {fmt_pct(q['pct'])}")
+            idx_json.append({"label": label, "price": q["price"], "pct": q["pct"]})
+        else:
+            idx_parts.append(f"{label}无行情")
+            idx_json.append({"label": label, "price": None, "pct": None})
+    lines = ["  ".join(idx_parts), f"现金 ¥{book['cash']:.2f}"]
+    pos_json = []
+    if book["positions"]:
+        lines.append("持仓")
+        for p in book["positions"]:
+            q = quote_of(quotes, p["code"])
+            lines.append(pos_line(p, q))
+            item = {
+                "code": display_code(p["code"]),
+                "name": p.get("name") or (q["name"] if q else ""),
+                "shares": p.get("shares") or 0,
+                "cost": p.get("cost") or 0,
+                "quote": _quote_payload(q),
+                "alert": bool(q) and pos_line(p, q).startswith("[ALERT]"),
+            }
+            if q and p.get("shares") and p.get("cost"):
+                item["pnl"] = round((q["price"] - float(p["cost"])) * float(p["shares"]), 2)
+            pos_json.append(item)
+    else:
+        lines.append("持仓 空")
+    watch_json = []
+    if book["watch"]:
+        lines.append("自选")
+        for w in book["watch"]:
+            q = quote_of(quotes, w["code"])
+            lines.append(watch_line(w, q))
+            watch_json.append({
+                "code": display_code(w["code"]),
+                "name": w.get("name") or (q["name"] if q else ""),
+                "quote": _quote_payload(q),
+            })
+    pocket = pocket_line(book.get("realized") or 0)
+    if len(lines) + 1 > 25:
+        extra = len(lines) + 1 - 25
+        lines = lines[:23] + [f"…另{extra + 1}行省略"]
+    lines.append(pocket)
+    payload = {
+        "indexes": idx_json,
+        "cash": book["cash"],
+        "realized": book.get("realized") or 0,
+        "positions": pos_json,
+        "watch": watch_json,
+    }
+    return emit_out(args, lines, payload, cap=25)
+
+
+def cmd_overnight(args: argparse.Namespace) -> int:
+    secids = [sid for sid, _, _ in OVERNIGHT_EM]
+    try:
+        data = fetch_eastmoney(secids)
+    except Exception as exc:
+        return fail(f"隔夜行情拉取失败：{exc}")
+    lines = []
+    rows = []
+    for sid, label, tag in OVERNIGHT_EM:
+        used = tag
+        q = data.get(sid)
+        if q is None and tag == "HXC":
+            try:
+                fb = fetch_eastmoney([KWEB_FALLBACK[0]])
+                q = fb.get(KWEB_FALLBACK[0])
+                if q:
+                    label = KWEB_FALLBACK[1]
+                    used = "KWEB"
+            except Exception:
+                q = None
+        if not q:
+            lines.append(f"{label} 无行情")
+            rows.append({"label": label, "symbol": used, "price": None, "pct": None})
+            continue
+        lines.append(f"{label} {fmt_px(q['price'])} {fmt_pct(q['pct'])}")
+        rows.append({"label": label, "symbol": used, "price": q["price"], "pct": q["pct"]})
+    return emit_out(args, lines[:5], {"overnight": rows}, cap=5)
+
+
+def cmd_quote(args: argparse.Namespace) -> int:
+    codes = args.codes
+    if not codes:
+        return fail("请给代码，例如：tea-egg-stock quote 510300 NVDA 00700")
+    symbols = []
+    bad = []
+    for c in codes:
+        try:
+            symbols.append(tencent_symbol(c))
+        except ValueError as exc:
+            bad.append(str(exc))
+    try:
+        quotes = fetch_tencent(symbols) if symbols else {}
+    except Exception as exc:
+        return fail(f"行情拉取失败：{exc}")
+    lines = []
+    rows = []
+    for c in codes:
+        try:
+            sym = tencent_symbol(c)
+        except ValueError:
+            lines.append(f"{c} 无法识别")
+            rows.append({"code": c, "ok": False, "error": "无法识别"})
+            continue
+        q = quotes.get(sym)
+        if not q:
+            lines.append(f"{display_code(c)} 无行情")
+            rows.append({"code": display_code(c), "ok": False, "error": "无行情"})
+            continue
+        name = short_name(q["name"])
+        lines.append(
+            f"{display_code(c)} {name} {fmt_px(q['price'])} {fmt_pct(q['pct'])} "
+            f"高{fmt_px(q['high'])} 低{fmt_px(q['low'])} 额{fmt_amt(q['amount'])}"
+        )
+        rows.append({
+            "code": display_code(c),
+            "ok": True,
+            "name": name,
+            "price": q["price"],
+            "pct": q["pct"],
+            "high": q["high"],
+            "low": q["low"],
+            "amount": q["amount"],
+        })
+    if len(lines) > 25:
+        lines = lines[:24] + [f"…另{len(lines) - 24}行省略"]
+    if bad and not any(r.get("ok") for r in rows):
+        return fail("；".join(bad))
+    return emit_out(args, lines, {"quotes": rows})
+
+
+def _shares_arg(raw: str) -> float:
+    n = float(raw)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("份额必须大于 0")
+    return n
+
+
+def _price_arg(raw: str) -> float:
+    n = float(raw)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("价格必须大于 0")
+    return n
+
+
+def cmd_trade_buy(args: argparse.Namespace) -> int:
+    book = load_book()
+    code = display_code(args.code)
+    shares = args.shares
+    price = args.price
+    comm = float(args.commission or 0)
+    if comm < 0:
+        return fail("佣金不能为负")
+    spend = shares * price + comm
+    cash = book["cash"]
+    if spend - cash > 1e-9 and not args.allow_overdraft:
+        return fail(f"现金不足：要花 {spend:.2f}，账上 {cash:.2f}。先 trade cash，或加 --allow-overdraft")
+    pos = find_pos(book, code)
+    if pos:
+        old_sh = float(pos["shares"] or 0)
+        old_cost = float(pos["cost"] or 0)
+        new_sh = old_sh + shares
+        pos["shares"] = _nice_shares(new_sh)
+        pos["cost"] = round((old_sh * old_cost + spend) / new_sh, 6) if new_sh else 0
+        if args.name:
+            pos["name"] = args.name
+    else:
+        pos = {
+            "code": code,
+            "name": args.name or "",
+            "shares": _nice_shares(shares),
+            "cost": round(spend / shares, 6),
+        }
+        book["positions"].append(pos)
+    book["cash"] = round(cash - spend, 2)
+    save_book(book)
+    print(
+        f"买 {code} {shares:g}份 @{fmt_px(price)} 佣{comm:.2f} "
+        f"成本{fmt_px(pos['cost'])} 现金¥{book['cash']:.2f}"
+    )
+    return 0
+
+
+def cmd_trade_sell(args: argparse.Namespace) -> int:
+    book = load_book()
+    code = display_code(args.code)
+    pos = find_pos(book, code)
+    if not pos:
+        return fail(f"没有持仓 {code}")
+    have = float(pos["shares"] or 0)
+    if args.shares - have > 1e-9:
+        return fail(f"份额不足：要卖 {args.shares:g}，持有 {have:g}")
+    comm = float(args.commission or 0)
+    if comm < 0:
+        return fail("佣金不能为负")
+    proceeds = args.shares * args.price - comm
+    remain = have - args.shares
+    cost = float(pos["cost"] or 0)
+    pnl = (args.price - cost) * args.shares - comm
+    if remain <= 1e-9:
+        book["positions"] = [p for p in book["positions"] if p is not pos]
+        remain = 0
+    else:
+        pos["shares"] = _nice_shares(remain)
+    book["cash"] = round(book["cash"] + proceeds, 2)
+    book["realized"] = round(float(book.get("realized") or 0) + pnl, 2)
+    save_book(book)
+    print(
+        f"卖 {code} {args.shares:g}份 @{fmt_px(args.price)} 佣{comm:.2f} "
+        f"盈{fmt_money(pnl)} 余{remain:g}份 现金¥{book['cash']:.2f} "
+        f"{pocket_line(book['realized'])}"
+    )
+    return 0
+
+
+def _nice_shares(n: float) -> int | float:
+    if abs(n - round(n)) < 1e-9:
+        return int(round(n))
+    return round(n, 4)
+
+
+def cmd_trade_cash(args: argparse.Namespace) -> int:
+    book = load_book()
+    raw = args.amount.strip()
+    if raw[0] in "+-" and len(raw) > 1 and raw[1:].replace(".", "", 1).isdigit():
+        delta = float(raw)
+        book["cash"] = round(book["cash"] + delta, 2)
+        verb = f"{delta:+.2f}"
+    else:
+        book["cash"] = round(float(raw), 2)
+        verb = f"设为{book['cash']:.2f}"
+    save_book(book)
+    print(f"现金{verb} → ¥{book['cash']:.2f}")
+    return 0
+
+
+def cmd_trade_stop(args: argparse.Namespace) -> int:
+    book = load_book()
+    code = display_code(args.code)
+    pos = find_pos(book, code)
+    if not pos:
+        return fail(f"没有持仓 {code}，先买入再设止盈止损")
+    parts = []
+    if args.tp is not None:
+        if len(args.tp) != 2:
+            return fail("止盈区请给两个价格，例如：--tp 0.880 0.905")
+        lo, hi = float(args.tp[0]), float(args.tp[1])
+        pos["tp"] = [round(min(lo, hi), 6), round(max(lo, hi), 6)]
+        parts.append(f"止盈{fmt_px(pos['tp'][0])}~{fmt_px(pos['tp'][1])}")
+    if args.hard is not None:
+        pos["stop"] = round(float(args.hard), 6)
+        parts.append(f"硬止损{fmt_px(pos['stop'])}")
+    if args.clear_tp:
+        pos.pop("tp", None)
+        parts.append("已清止盈")
+    if args.clear_stop:
+        pos.pop("stop", None)
+        parts.append("已清止损")
+    if not parts:
+        return fail("请给 --tp 低 高 和/或 --hard 价，或 --clear-tp / --clear-stop")
+    save_book(book)
+    print(f"{code} " + " ".join(parts))
+    return 0
+
+
+def cmd_trade_watch(args: argparse.Namespace) -> int:
+    book = load_book()
+    action = args.watch_action
+    if action == "list":
+        if not book["watch"]:
+            print("自选 空")
+            return 0
+        print("\n".join(f"{w['code']} {w.get('name') or ''}".strip() for w in book["watch"]))
+        return 0
+    code = display_code(args.code)
+    existing = [w for w in book["watch"] if display_code(w["code"]) == code]
+    if action == "add":
+        if existing:
+            if args.name:
+                existing[0]["name"] = args.name
+                save_book(book)
+                print(f"自选已有 {code}，已更新名称")
+            else:
+                print(f"自选已有 {code}")
+            return 0
+        book["watch"].append({"code": code, "name": args.name or ""})
+        save_book(book)
+        print(f"已加自选 {code}" + (f" {args.name}" if args.name else ""))
+        return 0
+    if not existing:
+        return fail(f"自选没有 {code}")
+    book["watch"] = [w for w in book["watch"] if display_code(w["code"]) != code]
+    save_book(book)
+    print(f"已删自选 {code}")
+    return 0
+
+
+def cmd_trade_show(args: argparse.Namespace) -> int:
+    path = book_path()
+    if not path.is_file():
+        return fail(f"账本不存在：{path}")
+    book = load_book(path)
+    lines = [f"现金 ¥{book['cash']:.2f}", pocket_line(book.get("realized") or 0)]
+    pos_json = []
+    if book["positions"]:
+        lines.append("持仓")
+        for p in book["positions"]:
+            bits = [display_code(p["code"]), p.get("name") or "", f"{p['shares']:g}份", f"成本{fmt_px(float(p['cost']) or 0)}"]
+            if p.get("tp"):
+                bits.append(f"止盈{fmt_px(p['tp'][0])}~{fmt_px(p['tp'][1])}")
+            if p.get("stop") is not None:
+                bits.append(f"止损{fmt_px(p['stop'])}")
+            lines.append(" ".join(x for x in bits if x))
+            pos_json.append(p)
+    else:
+        lines.append("持仓 空")
+    if book["watch"]:
+        lines.append("自选 " + "、".join(
+            f"{display_code(w['code'])}" + (f"({w['name']})" if w.get("name") else "")
+            for w in book["watch"]
+        ))
+    if book.get("funds"):
+        lines.append("基金 " + "、".join(
+            f"{f['code']}" + (f"({f['name']})" if f.get("name") else "")
+            for f in book["funds"]
+        ))
+    payload = {
+        "cash": book["cash"],
+        "realized": book.get("realized") or 0,
+        "positions": pos_json,
+        "watch": book.get("watch") or [],
+        "funds": book.get("funds") or [],
+    }
+    return emit_out(args, lines, payload)
+
+
+
+def parse_now(raw: str | None) -> datetime:
+    if not raw:
+        return datetime.now(SH)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(raw, fmt).replace(tzinfo=SH)
+        except ValueError:
+            continue
+    raise RuntimeError(f"无法解析时间：{raw}（示例：2026-12-03 10:00）")
+
+
+def is_a_share_session(now: datetime) -> bool:
+    now = now.astimezone(SH)
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 60 + now.minute
+    return (9 * 60 + 30 <= hm <= 11 * 60 + 30) or (13 * 60 <= hm <= 15 * 60)
+
+
+def session_forced(args: argparse.Namespace) -> bool:
+    if getattr(args, "force", False):
+        return True
+    return os.environ.get("TEA_EGG_STOCK_WATCH_FORCE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def alert_state_path(args: argparse.Namespace | None = None) -> Path:
+    if args and getattr(args, "state", None):
+        return Path(args.state)
+    return _ACTIVE_STATE or default_state_path()
+
+
+def load_alert_state(path: Path, day: str) -> dict:
+    if not path.is_file():
+        return {"day": day, "fired": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"day": day, "fired": {}}
+    if not isinstance(data, dict):
+        return {"day": day, "fired": {}}
+    if str(data.get("day") or "") != day:
+        return {"day": day, "fired": {}}
+    fired = data.get("fired") or {}
+    if not isinstance(fired, dict):
+        fired = {}
+    return {"day": day, "fired": fired}
+
+
+def save_alert_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+
+def fire_key(code: str, kind: str) -> str:
+    return f"{display_code(code)}:{kind}"
+
+
+def trigger_kinds(pos: dict, price: float) -> list[str]:
+    kinds = []
+    tp = pos.get("tp")
+    if tp and price >= float(tp[0]):
+        kinds.append("take_profit")
+    stop = pos.get("stop")
+    if stop is not None and price <= float(stop):
+        kinds.append("stop_loss")
+    return kinds
+
+
+def alert_message(pos: dict, price: float, kind: str) -> str:
+    code = display_code(pos["code"])
+    name = short_name(pos.get("name") or "")
+    bits = [f"tea-egg-stock [Stock Alert] {kind} {code}"]
+    if name:
+        bits.append(name)
+    bits.append(f"现价{fmt_px(price)}")
+    cost = float(pos.get("cost") or 0)
+    shares = float(pos.get("shares") or 0)
+    if cost:
+        bits.append(f"成本{fmt_px(cost)}")
+    if pos.get("tp"):
+        bits.append(f"止盈{fmt_px(pos['tp'][0])}~{fmt_px(pos['tp'][1])}")
+    if pos.get("stop") is not None:
+        bits.append(f"止损{fmt_px(pos['stop'])}")
+    if shares and cost:
+        pnl = (price - cost) * shares
+        pnl_pct = (price / cost - 1) * 100
+        bits.append(f"盈{fmt_money(pnl)}({fmt_pct(pnl_pct)})")
+        bits.append(f"≈{fun_units(pnl)}")
+    return " ".join(bits)
+
+
+def parse_mock_prices(items: list[str] | None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for raw in items or []:
+        if "=" in raw:
+            code, _, px = raw.partition("=")
+        elif ":" in raw:
+            code, _, px = raw.partition(":")
+        else:
+            raise RuntimeError(f"--price 格式应为 代码=价格：{raw}")
+        out[display_code(code)] = float(px)
+    return out
+
+
+def deliver_notify_cmd(cmd: str, text: str) -> bool:
+    filled = cmd.replace("{msg}", text)
+    env = os.environ.copy()
+    env["TEA_EGG_STOCK_ALERT"] = text
+    result = subprocess.run(filled, shell=True, input=text, text=True, env=env)
+    if result.returncode == 0:
+        return True
+    print(f"stock-watch: notify-cmd 失败，exit {result.returncode}", file=sys.stderr)
+    return False
+
+
+def deliver_webhook(url: str, text: str, alerts: list[dict]) -> bool:
+    body = json.dumps({"text": text, "alerts": alerts}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": UA},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            if 200 <= getattr(resp, "status", 200) < 300:
+                return True
+            print(f"stock-watch: webhook HTTP {resp.status}", file=sys.stderr)
+            return False
+    except urllib.error.URLError as exc:
+        print(f"stock-watch: webhook 失败：{exc}", file=sys.stderr)
+        return False
+
+
+def deliver_alert(args: argparse.Namespace, text: str, alerts: list[dict]) -> bool:
+    if args.dry_run:
+        print(f"dry-run: {text}")
+        return True
+    if args.stdout_only:
+        print(text)
+        return True
+    custom = bool(args.notify_cmd or args.webhook)
+    ok = True
+    if args.notify_cmd:
+        ok = deliver_notify_cmd(args.notify_cmd, text) and ok
+    if args.webhook:
+        ok = deliver_webhook(args.webhook, text, alerts) and ok
+    if custom:
+        return ok
+    print(text)
+    return True
+
+
+def want_exit_code(args: argparse.Namespace) -> bool:
+    return bool(args.exit_code or args.stdout_only)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    now = parse_now(args.now)
+    if not session_forced(args) and not is_a_share_session(now):
+        return 0
+    path = book_path()
+    if not path.is_file():
+        return 0
+    book = load_book(path)
+    armed = [p for p in book["positions"] if p.get("tp") or p.get("stop") is not None]
+    if not armed:
+        return 0
+    mocks = parse_mock_prices(args.price)
+    prices: dict[str, float] = {}
+    if mocks:
+        prices = mocks
+    else:
+        symbols = []
+        for p in armed:
+            try:
+                symbols.append(tencent_symbol(p["code"]))
+            except ValueError:
+                pass
+        if not symbols:
+            return 0
+        try:
+            quotes = fetch_tencent(symbols)
+        except Exception as exc:
+            return fail(f"行情拉取失败：{exc}")
+        for p in armed:
+            q = quote_of(quotes, p["code"])
+            if q:
+                prices[display_code(p["code"])] = q["price"]
+    day = now.astimezone(SH).strftime("%Y-%m-%d")
+    state_path = alert_state_path(args)
+    state = load_alert_state(state_path, day)
+    pending: list[tuple[dict, str, float]] = []
+    for pos in armed:
+        code = display_code(pos["code"])
+        if code not in prices:
+            continue
+        price = prices[code]
+        for kind in trigger_kinds(pos, price):
+            if fire_key(code, kind) in state["fired"]:
+                continue
+            pending.append((pos, kind, price))
+    if not pending:
+        return 0
+    delivered = 0
+    for pos, kind, price in pending:
+        text = alert_message(pos, price, kind)
+        payload = [{
+            "code": display_code(pos["code"]),
+            "name": pos.get("name") or "",
+            "kind": kind,
+            "price": price,
+            "cost": pos.get("cost") or 0,
+            "tp": pos.get("tp"),
+            "stop": pos.get("stop"),
+        }]
+        if args.dry_run:
+            deliver_alert(args, text, payload)
+            delivered += 1
+            continue
+        if not deliver_alert(args, text, payload):
+            continue
+        state["day"] = day
+        state["fired"][fire_key(pos["code"], kind)] = now.astimezone(SH).isoformat(timespec="seconds")
+        delivered += 1
+    if delivered:
+        if not args.dry_run:
+            save_alert_state(state_path, state)
+        if want_exit_code(args):
+            return 2
+    return 0
+
+
+
+def short_fund_name(name: str) -> str:
+    name = re.sub(r"\(QDII\)", "", name)
+    name = name.replace("人民币A", "").replace("人民币C", "")
+    name = name.replace("发起", "")
+    name = name.replace("持有期超短债债券", "超短债").replace("持有超短债", "超短债")
+    return re.sub(r"\s+", "", name).strip() or name.strip()
+
+
+def fmt_nav_date(raw: str | None) -> str:
+    if not raw:
+        return ""
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", str(raw).strip())
+    if not m:
+        return str(raw).strip()
+    return f"{m.group(2)}-{m.group(3)}"
+
+
+def fmt_yiwan(yuan: float) -> str:
+    v = yuan / 1e12
+    s = f"{v:.2f}".rstrip("0").rstrip(".")
+    return f"{s}万亿"
+
+
+def fund_pnl(fund: dict, price: float) -> tuple[float | None, float | None]:
+    """返回 (盈亏元, 盈亏%)；缺成本或数量时不要用 0 填。"""
+    if price <= 0:
+        return None, None
+    cost = fund.get("cost")
+    shares = fund.get("shares")
+    amount = fund.get("amount")
+    if shares and cost:
+        pnl = (price - cost) * shares
+        return pnl, (price / cost - 1) * 100
+    if amount and cost:
+        shares = amount / cost
+        pnl = (price - cost) * shares
+        return pnl, (price / cost - 1) * 100
+    if amount and shares:
+        cost = amount / shares
+        pnl = (price - cost) * shares
+        return pnl, (price / cost - 1) * 100
+    if cost:
+        return None, (price / cost - 1) * 100
+    return None, None
+
+
+def fetch_fund_search(code: str) -> dict:
+    url = (
+        "https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx"
+        f"?m=1&key={urllib.parse.quote(code)}"
+    )
+    try:
+        data = json.loads(http_get(url, encoding="utf-8"))
+    except Exception:
+        return {}
+    for row in data.get("Datas") or []:
+        if str(row.get("CODE") or "") != code:
+            continue
+        info = row.get("FundBaseInfo") or {}
+        out = {"name": row.get("NAME") or info.get("SHORTNAME") or ""}
+        nav = info.get("DWJZ")
+        date = info.get("FSRQ")
+        try:
+            if nav not in (None, ""):
+                out["nav"] = float(nav)
+        except (TypeError, ValueError):
+            pass
+        if date:
+            out["nav_date"] = str(date)
+        return out
+    return {}
+
+
+def fetch_fund_push2(codes: list[str]) -> dict[str, dict]:
+    if not codes:
+        return {}
+    secids = ",".join(f"150.{c}" for c in codes)
+    url = (
+        "https://push2delay.eastmoney.com/api/qt/ulist.np/get?fltt=2&np=1"
+        f"&secids={secids}&fields=f2,f3,f12,f14,f15,f16,f17,f18"
+    )
+    data = json.loads(http_get(url, encoding="utf-8"))
+    rows = ((data.get("data") or {}).get("diff")) or []
+    out: dict[str, dict] = {}
+    for row in rows:
+        code = str(row.get("f12") or "")
+        price = row.get("f2")
+        if price in (None, "", "-"):
+            continue
+        try:
+            price = float(price)
+            pct = float(row.get("f3") or 0)
+        except (TypeError, ValueError):
+            continue
+        high, low = row.get("f15"), row.get("f16")
+        try:
+            is_estimate = float(high or price) != float(low or price)
+        except (TypeError, ValueError):
+            is_estimate = False
+        out[code] = {
+            "price": price,
+            "pct": pct,
+            "name": row.get("f14") or code,
+            "kind": "est" if is_estimate else "nav",
+        }
+    return out
+
+
+def fetch_fund_quotes(codes: list[str]) -> dict[str, dict]:
+    uniq = []
+    for c in codes:
+        if c and c not in uniq:
+            uniq.append(c)
+    if not uniq:
+        return {}
+    quotes: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        push_fut = pool.submit(fetch_fund_push2, uniq)
+        search_futs = {pool.submit(fetch_fund_search, c): c for c in uniq}
+        try:
+            quotes = push_fut.result()
+        except Exception as exc:
+            quotes = {}
+            # 东财列表失败时再完全走搜索净值兜底
+            _ = exc
+        for fut, code in search_futs.items():
+            try:
+                info = fut.result()
+            except Exception:
+                info = {}
+            q = quotes.get(code) or {}
+            if info.get("name") and not q.get("name"):
+                q["name"] = info["name"]
+            if info.get("nav_date"):
+                q["nav_date"] = info["nav_date"]
+            if "price" not in q and "nav" in info:
+                q["price"] = info["nav"]
+                q["kind"] = "nav"
+                q.setdefault("pct", 0.0)
+            elif "nav" in info and "price" in q and q.get("kind") != "est":
+                # 搜索接口与列表净值一致时补日期；不一致则列表可能是更新估值
+                try:
+                    if abs(float(info["nav"]) - float(q["price"])) > 1e-4:
+                        q["kind"] = "est"
+                except (TypeError, ValueError):
+                    pass
+            if q:
+                quotes[code] = q
+    return quotes
+
+
+def fund_line(fund: dict, q: dict | None) -> str:
+    code = fund["code"]
+    name = short_fund_name(fund.get("name") or (q or {}).get("name") or "")
+    if not q or "price" not in q:
+        return f"{code} {name} 无行情".strip()
+    kind = "估值" if q.get("kind") == "est" else "净值"
+    date = fmt_nav_date(q.get("nav_date")) if kind == "净值" else ""
+    bits = [f"{code} {name} {kind}{fmt_px(q['price'])}"]
+    if date:
+        bits[-1] += f"({date})"
+    if q.get("pct") is not None:
+        bits.append(fmt_pct(q["pct"]))
+    pnl, pnl_pct = fund_pnl(fund, q["price"])
+    if pnl is not None and pnl_pct is not None:
+        bits.append(f"盈{fmt_money(pnl)}({fmt_pct(pnl_pct)})")
+    elif pnl_pct is not None:
+        bits.append(f"盈{fmt_pct(pnl_pct)}")
+    return " ".join(x for x in bits if x).strip()
+
+
+def cmd_funds(args: argparse.Namespace) -> int:
+    path = book_path()
+    if not path.is_file():
+        return fail(f"账本不存在：{path}")
+    book = load_book(path)
+    funds = book.get("funds") or []
+    if not funds:
+        lines = ["基金 空（可用 trade fund-add 添加）"]
+        return emit_out(args, lines, {"funds": [], "total_pnl": None})
+    codes = [f["code"] for f in funds]
+    try:
+        quotes = fetch_fund_quotes(codes)
+    except Exception as exc:
+        return fail(f"基金行情拉取失败：{exc}")
+    lines = []
+    rows = []
+    pnls = []
+    for fund in funds:
+        q = quotes.get(fund["code"])
+        lines.append(fund_line(fund, q))
+        row = {
+            "code": fund["code"],
+            "name": fund.get("name") or (q or {}).get("name") or "",
+            "quote": None,
+        }
+        if q and "price" in q:
+            row["quote"] = {
+                "price": q["price"],
+                "pct": q.get("pct"),
+                "kind": q.get("kind") or "nav",
+                "nav_date": q.get("nav_date"),
+            }
+            pnl, pnl_pct = fund_pnl(fund, q["price"])
+            row["pnl"] = None if pnl is None else round(pnl, 2)
+            row["pnl_pct"] = None if pnl_pct is None else round(pnl_pct, 2)
+            if pnl is not None:
+                pnls.append(pnl)
+        rows.append(row)
+    total = round(sum(pnls), 2) if pnls else None
+    if total is not None:
+        lines.append(f"基金合计 盈{fmt_money(total)} ≈{fun_units(total)}")
+    if len(lines) > 25:
+        keep_tail = 1 if total is not None else 0
+        body = lines[: 25 - keep_tail - 1] + [f"…另{len(lines) - 25 + 1}行省略"]
+        if keep_tail:
+            body.append(lines[-1])
+        lines = body
+    return emit_out(args, lines, {"funds": rows, "total_pnl": total}, cap=25)
+
+
+def fetch_board_rank(desc: bool) -> list[dict]:
+    po = "1" if desc else "0"
+    url = (
+        "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=5&np=1&fltt=2&invt=2"
+        f"&fid=f3&po={po}&fs=m:90+t:2+s:2+f:!50&fields=f12,f14,f3"
+    )
+    data = json.loads(http_get(url, encoding="utf-8"))
+    rows = ((data.get("data") or {}).get("diff")) or []
+    out = []
+    for row in rows[:5]:
+        try:
+            out.append({
+                "code": row.get("f12") or "",
+                "name": row.get("f14") or "",
+                "pct": float(row.get("f3") or 0),
+            })
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def fetch_two_market_turnover() -> float:
+    url = (
+        "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2"
+        "&secids=1.000001,0.399001&fields=f6,f12"
+    )
+    data = json.loads(http_get(url, encoding="utf-8"))
+    rows = ((data.get("data") or {}).get("diff")) or []
+    total = 0.0
+    for row in rows:
+        if str(row.get("f12")) in {"000001", "399001"}:
+            try:
+                total += float(row.get("f6") or 0)
+            except (TypeError, ValueError):
+                pass
+    return total
+
+
+def cmd_sector(args: argparse.Namespace) -> int:
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            up_f = pool.submit(fetch_board_rank, True)
+            down_f = pool.submit(fetch_board_rank, False)
+            amt_f = pool.submit(fetch_two_market_turnover)
+            up, down, amount = up_f.result(), down_f.result(), amt_f.result()
+    except Exception as exc:
+        return fail(f"板块行情拉取失败：{exc}")
+    lines = [f"两市成交 {fmt_yiwan(amount)}" if amount else "两市成交 无数据", "领涨"]
+    if up:
+        lines.extend(f"{r['name']} {fmt_pct(r['pct'])}" for r in up)
+    else:
+        lines.append("（无数据）")
+    lines.append("领跌")
+    if down:
+        lines.extend(f"{r['name']} {fmt_pct(r['pct'])}" for r in down)
+    else:
+        lines.append("（无数据）")
+    payload = {"turnover": amount, "gainers": up, "losers": down}
+    return emit_out(args, lines, payload, cap=16)
+
+
+def find_fund(book: dict, code: str) -> dict | None:
+    code = str(code).strip()
+    for f in book.get("funds") or []:
+        if f.get("code") == code:
+            return f
+    return None
+
+
+def cmd_trade_fund_add(args: argparse.Namespace) -> int:
+    book = load_book()
+    code = args.code.strip()
+    if not re.fullmatch(r"\d{6}", code):
+        return fail(f"基金代码应为 6 位数字：{code}")
+    if find_fund(book, code):
+        return fail(f"账本已有基金 {code}，改金额/成本请用 trade fund-set")
+    item = normalize_fund({
+        "code": code,
+        "name": args.name or "",
+        "amount": args.amount,
+        "shares": args.shares,
+        "cost": args.cost,
+    })
+    book.setdefault("funds", []).append(item)
+    save_book(book)
+    print(f"已加基金 {code}" + (f" {item.get('name')}" if item.get("name") else ""))
+    return 0
+
+
+def cmd_trade_fund_set(args: argparse.Namespace) -> int:
+    book = load_book()
+    code = args.code.strip()
+    item = find_fund(book, code)
+    if not item:
+        return fail(f"账本没有基金 {code}，先 trade fund-add")
+    if args.name:
+        item["name"] = args.name
+    if args.amount is not None:
+        if args.amount == 0:
+            item.pop("amount", None)
+        else:
+            item["amount"] = args.amount
+    if args.shares is not None:
+        if args.shares == 0:
+            item.pop("shares", None)
+        else:
+            item["shares"] = args.shares
+    if args.cost is not None:
+        if args.cost == 0:
+            item.pop("cost", None)
+        else:
+            item["cost"] = args.cost
+    save_book(book)
+    bits = [code, item.get("name") or ""]
+    if item.get("amount") is not None:
+        bits.append(f"金额{item['amount']:g}")
+    if item.get("shares") is not None:
+        bits.append(f"{item['shares']:g}份")
+    if item.get("cost") is not None:
+        bits.append(f"成本{fmt_px(item['cost'])}")
+    print("已更新 " + " ".join(x for x in bits if x))
+    return 0
+
+
+def cmd_trade_fund_rm(args: argparse.Namespace) -> int:
+    book = load_book()
+    code = args.code.strip()
+    if not find_fund(book, code):
+        return fail(f"账本没有基金 {code}")
+    book["funds"] = [f for f in book.get("funds") or [] if f.get("code") != code]
+    save_book(book)
+    print(f"已删基金 {code}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "-c",
+        "--config",
+        help="账本 JSON 路径（也可用环境变量 TEA_EGG_STOCK_CONFIG）",
+    )
+    p = argparse.ArgumentParser(
+        prog="tea-egg-stock",
+        parents=[common],
+        description=(
+            "茶叶蛋盯盘小账本。默认 check。"
+            "账本：--config / TEA_EGG_STOCK_CONFIG，"
+            "默认 ~/.config/tea-egg-stock/portfolio.json；"
+            "模板见 portfolio.example.json。"
+            "巡查防抖：watch --state / TEA_EGG_STOCK_STATE，"
+            "默认 ~/.config/tea-egg-stock/watch_state.json。"
+        ),
+    )
+    p.add_argument(
+        "--state",
+        help="巡查防抖状态文件（也可用环境变量 TEA_EGG_STOCK_STATE；仅 watch 使用）",
+    )
+    json_flag = argparse.ArgumentParser(add_help=False)
+    json_flag.add_argument("--json", action="store_true", help="JSON 输出，方便二次扩展")
+    sub = p.add_subparsers(dest="cmd")
+
+    sub.add_parser("check", parents=[common, json_flag], help="一键查岗：持仓+自选+沪/科创/创业，底部显示落袋盈亏")
+    sub.add_parser("overnight", parents=[common, json_flag], help="隔夜美股与汇率风向，≤5 行")
+    sub.add_parser("funds", parents=[common, json_flag], help="场外基金净值/估值与盈亏，不并入 check")
+    sub.add_parser("sector", parents=[common, json_flag], help="两市成交额与行业板块领涨领跌，不并入 check")
+
+    q = sub.add_parser("quote", parents=[common, json_flag], help="临查代码：A股/场内ETF/港美股")
+    q.add_argument("codes", nargs="+", help="代码，如 510300、NVDA、00700")
+
+    t = sub.add_parser("trade", parents=[common], help="更新账本：买卖、现金、止盈止损、自选")
+    ts = t.add_subparsers(dest="trade_cmd", required=True)
+
+    b = ts.add_parser("buy", parents=[common], help="买入（更新份额、含佣成本、现金）")
+    b.add_argument("code")
+    b.add_argument("shares", type=_shares_arg)
+    b.add_argument("price", type=_price_arg)
+    b.add_argument("--name", default="", help="持仓名称")
+    b.add_argument("--commission", type=float, default=0, help="佣金（元），计入成本")
+    b.add_argument("--allow-overdraft", action="store_true", help="允许现金为负")
+
+    s = ts.add_parser("sell", parents=[common], help="卖出（减份额、回现金）")
+    s.add_argument("code")
+    s.add_argument("shares", type=_shares_arg)
+    s.add_argument("price", type=_price_arg)
+    s.add_argument("--commission", type=float, default=0, help="佣金（元），从回款扣除")
+
+    c = ts.add_parser("cash", parents=[common], help="设现金，或用 +10 / -5 增减")
+    c.add_argument("amount", help="绝对值，或带符号的增减")
+
+    st = ts.add_parser("stop", parents=[common], help="调整止盈区 / 硬止损")
+    st.add_argument("code")
+    st.add_argument("--tp", nargs=2, type=float, metavar=("低", "高"), help="止盈区")
+    st.add_argument("--hard", type=float, metavar="价", help="硬止损")
+    st.add_argument("--clear-tp", action="store_true")
+    st.add_argument("--clear-stop", action="store_true")
+
+    w = ts.add_parser("watch", parents=[common], help="自选观察池")
+    ws = w.add_subparsers(dest="watch_action", required=True)
+    wa = ws.add_parser("add", help="加入自选")
+    wa.add_argument("code")
+    wa.add_argument("--name", default="")
+    wd = ws.add_parser("del", help="移出自选")
+    wd.add_argument("code")
+    ws.add_parser("list", help="列出自选")
+
+    fa = ts.add_parser("fund-add", parents=[common], help="添加场外基金")
+    fa.add_argument("code")
+    fa.add_argument("--name", default="")
+    fa.add_argument("--amount", type=float, default=None, help="投入金额（元）")
+    fa.add_argument("--shares", type=float, default=None, help="份额")
+    fa.add_argument("--cost", type=float, default=None, help="单位净值成本")
+
+    fs_ = ts.add_parser("fund-set", parents=[common], help="更新基金名称/金额/份额/成本，数值 0 表示清除该字段")
+    fs_.add_argument("code")
+    fs_.add_argument("--name", default="")
+    fs_.add_argument("--amount", type=float, default=None)
+    fs_.add_argument("--shares", type=float, default=None)
+    fs_.add_argument("--cost", type=float, default=None)
+
+    frm = ts.add_parser("fund-rm", parents=[common], help="移除场外基金")
+    frm.add_argument("code")
+
+    ts.add_parser("show", parents=[common, json_flag], help="只看账本，不拉行情")
+
+    wcmd = sub.add_parser(
+        "watch",
+        parents=[common],
+        help="盘中触线巡查（给 LaunchAgent / cron 调）。自选增删请用 trade watch",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "退出码：无触线，或默认 / --notify-cmd / --webhook 投递成功为 0；运行出错为 1。\n"
+            "只有显式 --stdout-only 或 --exit-code 时，有触线才返回 2（避免 LaunchAgent 把告警记成失败）。\n"
+            "投递：默认打印到 stdout。也可用 --notify-cmd / --webhook；--stdout-only 只打印。"
+        ),
+    )
+    wcmd.add_argument("--force", action="store_true", help="跳过交易时段门控（也可用 TEA_EGG_STOCK_WATCH_FORCE=1）")
+    wcmd.add_argument("--now", help="假定当前时间（Asia/Shanghai），如 2026-12-03 10:00")
+    wcmd.add_argument("--state", help="防抖状态文件（默认 ~/.config/tea-egg-stock/watch_state.json）")
+    wcmd.add_argument("--price", action="append", default=[], metavar="代码=价", help="模拟现价，不拉行情")
+    wcmd.add_argument("--dry-run", action="store_true", help="只打印将投递的内容，不发 webhook / notify-cmd")
+    wcmd.add_argument("--stdout-only", action="store_true", help="只打印告警到 stdout，有触线时退出码 2")
+    wcmd.add_argument("--exit-code", action="store_true", help="有触线时返回 2（LaunchAgent 默认不要加）")
+    wcmd.add_argument("--notify-cmd", help="自定义通知命令，可用 {msg}，告警正文也会进 stdin")
+    wcmd.add_argument("--webhook", help="POST JSON {text, alerts} 到该 URL")
+    return p
+
+
+KNOWN = {"check", "overnight", "quote", "funds", "sector", "trade", "watch", "-h", "--help"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        argv = ["check"]
+    elif argv[0] not in KNOWN:
+        if argv[0].startswith("-"):
+            pass  # 交给 argparse 报错
+        else:
+            print(f"未知命令：{argv[0]}。用 check / overnight / quote / funds / sector / trade / watch，或 -h", file=sys.stderr)
+            return 2
+    # 先从 argv 任意位置取出 --config / --state。
+    # 否则子命令 argparse 的默认 None 会覆盖父解析器已经读到的路径。
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("-c", "--config")
+    pre.add_argument("--state")
+    pre_args, _ = pre.parse_known_args(argv)
+    apply_path_args(pre_args)
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    cmd = args.cmd or "check"
+    apply_path_args(args)
+    try:
+        if cmd == "check":
+            return cmd_check(args)
+        if cmd == "overnight":
+            return cmd_overnight(args)
+        if cmd == "quote":
+            return cmd_quote(args)
+        if cmd == "funds":
+            return cmd_funds(args)
+        if cmd == "sector":
+            return cmd_sector(args)
+        if cmd == "watch":
+            return cmd_watch(args)
+        if cmd == "trade":
+            tcmd = args.trade_cmd
+            if tcmd == "buy":
+                return cmd_trade_buy(args)
+            if tcmd == "sell":
+                return cmd_trade_sell(args)
+            if tcmd == "cash":
+                return cmd_trade_cash(args)
+            if tcmd == "stop":
+                return cmd_trade_stop(args)
+            if tcmd == "watch":
+                return cmd_trade_watch(args)
+            if tcmd == "fund-add":
+                return cmd_trade_fund_add(args)
+            if tcmd == "fund-set":
+                return cmd_trade_fund_set(args)
+            if tcmd == "fund-rm":
+                return cmd_trade_fund_rm(args)
+            if tcmd == "show":
+                return cmd_trade_show(args)
+        return fail("未知命令")
+    except RuntimeError as exc:
+        return fail(str(exc))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
