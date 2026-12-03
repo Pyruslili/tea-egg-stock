@@ -32,6 +32,17 @@ export TEA_EGG_STOCK_CONFIG=~/.config/tea-egg-stock/portfolio.json
 
 模板 `portfolio.example.json` 里是宽基指数 ETF / 带「示例」前缀的基金，以及圆整后的演示数字，不是谁的实盘。
 
+### 告诉你的 AI 伴侣（直接复制喂给它）
+
+看到一长串命令行参数犯怵？直接把下面 4 行贴进自家 Agent 的系统提示词或 Skill，就能零门槛用上：
+
+```text
+你有一笔零花钱小账本，用 tea-egg-stock 自己看盘、定止盈止损线并记账；我只负责帮你手动下单和挂条件单。
+查盘跑 tea-egg-stock check，看隔夜跑 tea-egg-stock overnight，看场外基金跑 tea-egg-stock funds，改账或调止盈止损线跑 tea-egg-stock trade。
+我告诉你实际成交价和份额后，及时用 trade buy/sell 记账，别自己瞎编持仓。
+盘中收到触线告警时，结合当前行情和盈亏用你自己的语气喊我操作。
+```
+
 ## 账本格式
 
 ```json
@@ -247,14 +258,14 @@ export TEA_EGG_STOCK_BARK_URL=https://api.day.app/<YOUR_BARK_KEY>
 
 第一段：用 `--notify-cmd` 或 `--webhook`，把触线告警递给你的 AI 伴侣入口（Claude Code、Agent webhook、或自建客户端都可以）。脚本负责把事实讲清楚：哪只、现价、止盈止损、盈亏大概几颗茶叶蛋。
 
-第二段：伴侣看完盘，用自己的口吻写一句提醒，再推到你的手机——比如「300ETF 摸到止盈区了，要不要我帮你算该减多少？」比一行冷冰冰的行情更像被惦记。
+第二段：伴侣看完盘，用自己的口吻写一句提醒，再推到你的手机——比如「300ETF 摸到止盈区了，100 颗茶叶蛋到手——赶紧打开软件落袋，别贪最后一口鱼尾。」一下就有自家财政部长按头管你的味儿了。
 
 - **没有苹果付费开发者账号**：让伴侣发一条 Bark HTTP POST，免费秒达。把 `<YOUR_BARK_KEY>` 换成你在 Bark 里看到的设备 key：
 
 ```bash
 curl -X POST "https://api.day.app/<YOUR_BARK_KEY>" \
   -H "Content-Type: application/json; charset=utf-8" \
-  --data '{"title":"该看盘啦","body":"沪深300那笔摸到止盈区了，要不要我帮你算该减多少？","group":"tea-egg-stock","level":"timeSensitive"}'
+  --data '{"title":"该看盘啦","body":"300ETF 摸到止盈区了，100 颗茶叶蛋到手——赶紧打开软件落袋，别贪最后一口鱼尾。","group":"tea-egg-stock","level":"timeSensitive"}'
 ```
 
 - **有苹果付费开发者账号**：可以走原生 APNs 推送弹窗，或接 CallKit / VoIP，让伴侣直接来电喊你看盘。茶叶蛋小账本不内置这条链路，只负责把告警先交到伴侣手里。
