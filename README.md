@@ -287,4 +287,4 @@ curl -X POST "https://api.day.app/<YOUR_BARK_KEY>" \
 
 ## License
 
-[MIT](LICENSE) © 2026 Pyruslili
+[MITNC-1.0](LICENSE) © 2026 Pyruslili
